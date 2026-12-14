@@ -23,6 +23,28 @@ if ($Action -eq 'stop') {
     exit
 }
 if ($Action -eq 'status') { if (Get-WatcherProcess) { Write-Host 'Download watcher is running.' } else { Write-Host 'Download watcher is not running.' }; exit }
+$blender = 'C:\Program Files\Blender Foundation\Blender 5.0\blender.exe'
+$blendLimit = 3
+$blendWindow = [TimeSpan]::FromSeconds(30)
+$blendClock = [Diagnostics.Stopwatch]::StartNew()
+$blendStarts = [System.Collections.Generic.Queue[TimeSpan]]::new()
+
+function Open-BlendFile([string]$path) {
+    $cutoff = $blendClock.Elapsed - $blendWindow
+    while ($blendStarts.Count -gt 0 -and $blendStarts.Peek() -le $cutoff) {
+        [void]$blendStarts.Dequeue()
+    }
+    if ($blendStarts.Count -ge $blendLimit) {
+        Log "Skipped Blender auto-open (rate limit): $path"
+        return
+    }
+    try {
+        Start-Process -FilePath $blender -ArgumentList ('"' + $path + '"')
+        $blendStarts.Enqueue($blendClock.Elapsed)
+        Log "Opened $path"
+    } catch { Log "Could not launch $path : $_" }
+}
+
 $mutex = New-Object System.Threading.Mutex($false, 'Local\CodexDownloadWatcher')
 if (-not $mutex.WaitOne(0)) { exit }
 try {
@@ -45,10 +67,7 @@ try {
             try {
                 $stream = [IO.File]::Open($key, 'Open', 'Read', 'None'); $stream.Close()
                 if ($f.Extension -ieq '.blend') {
-                    $blender = 'C:\Program Files\Blender Foundation\Blender 5.0\blender.exe'
-                    if (-not (Test-Path -LiteralPath $blender)) { throw "Blender not found: $blender" }
-                    Start-Process -FilePath $blender -ArgumentList ('"' + $key + '"')
-                    Log "Opened $key"
+                    Open-BlendFile $key
                 } else {
                     $destination = Join-Path $Directory $f.BaseName
                     if (Test-Path -LiteralPath $destination) { Log "Skipped existing destination: $destination"; $s.Done=$true; continue }
@@ -56,13 +75,8 @@ try {
                     try { [IO.Compression.ZipFile]::ExtractToDirectory($key, $staging); Move-Item -LiteralPath $staging -Destination $destination -ErrorAction Stop } finally { if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force } }
                     Log "Extracted $key to $destination"
                     try { Start-Process -FilePath explorer.exe -ArgumentList ('/n,"' + $destination + '"') } catch { Log "Could not open folder $destination : $_" }
-                    $blender = 'C:\Program Files\Blender Foundation\Blender 5.0\blender.exe'
                     foreach ($blendFile in Get-ChildItem -LiteralPath $destination -Filter '*.blend' -File -Recurse) {
-                        try {
-                            if (-not (Test-Path -LiteralPath $blender)) { throw "Blender not found: $blender" }
-                            Start-Process -FilePath $blender -ArgumentList ('"' + $blendFile.FullName + '"')
-                            Log "Opened extracted Blender file $($blendFile.FullName)"
-                        } catch { Log "Could not open Blender file $($blendFile.FullName) : $_" }
+                        Open-BlendFile $blendFile.FullName
                     }
                 }
                 $s.Done=$true
